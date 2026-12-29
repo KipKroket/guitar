@@ -216,9 +216,8 @@
     if (withFavStar && song.learning) {
       const learningBadge = document.createElement("span");
       learningBadge.className = "song-item__learning";
-      learningBadge.setAttribute("aria-label", "Still learning");
-      learningBadge.innerHTML =
-        '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M6 3v18" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M6 4.2h10.5l-2.6 3.4 2.6 3.4H6Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+      learningBadge.setAttribute("aria-label", "To learn");
+      learningBadge.innerHTML = ICONS.learn;
       li.appendChild(learningBadge);
     }
 
@@ -246,7 +245,7 @@
     favorites: (s) => !!s.favorite,
     learning: (s) => !!s.learning,
   };
-  const FILTER_NAMES = { favorites: "favorites", learning: "songs you're learning" };
+  const FILTER_NAMES = { favorites: "favorites", learning: "songs to learn" };
 
   function renderLibraryList() {
     const sorted = sortedLibrary();
@@ -268,9 +267,19 @@
     }
     const n = sorted.length;
     countEl.textContent = n === 0 ? "" : n === 1 ? "1 song" : n + " songs";
-    shown.forEach((song) => {
-      listEl.appendChild(renderSongRow(song, { withFavStar: true }));
-    });
+    // Songs still to learn sit below the rest, under a small divider. With the
+    // "To learn" filter on (or nothing else to show) there is just one group.
+    const ready = shown.filter((s) => !s.learning);
+    const toLearn = shown.filter((s) => s.learning);
+    const addRow = (song) => listEl.appendChild(renderSongRow(song, { withFavStar: true }));
+    ready.forEach(addRow);
+    if (ready.length && toLearn.length) {
+      const divider = document.createElement("li");
+      divider.className = "song-list__divider";
+      divider.textContent = "To learn";
+      listEl.appendChild(divider);
+    }
+    toLearn.forEach(addRow);
   }
 
   filterInput.addEventListener("input", () => {
@@ -1010,7 +1019,7 @@
         onClick: () => a.edit(),
       },
       {
-        label: saved && findEntry(currentDetailId).learning ? "Mark as learned" : "Mark as learning",
+        label: saved && findEntry(currentDetailId).learning ? "Mark as learned" : "Mark to learn",
         icon: ICONS.learn,
         hidden: !saved,
         onClick: () => toggleLearning(currentDetailId),

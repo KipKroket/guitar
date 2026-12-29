@@ -686,8 +686,8 @@ body[data-instrument="piano"] .instrument-switch__icon--piano,
   margin-top: 0.1rem;
 }
 
-/* Small "still learning" flag shown in the library list -- mirrors the state
-   set from the detail page's own learning button. */
+/* Small graduation cap on songs marked "to learn" -- same icon as the "Mark to
+   learn" item in the song screen's menu. */
 .song-item__learning {
   display: flex;
   align-items: center;
@@ -698,7 +698,23 @@ body[data-instrument="piano"] .instrument-switch__icon--piano,
   color: var(--ember);
   margin-right: -0.35rem;
 }
-.song-item__learning svg path:last-child { fill: currentColor; }
+
+/* Separates the "to learn" songs at the bottom of the library from the rest. */
+.song-list__divider {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 1rem 0 0.4rem;
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--ink-soft);
+}
+.song-list__divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
 
 .search-status {
   font-size: 0.85rem;
