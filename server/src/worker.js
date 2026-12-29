@@ -20,7 +20,7 @@
 // is a straight port of mergeSnapshots() in app/js/library.js — keep them
 // in step.
 //
-// /song by { artist, title } searches Ultimate Guitar and Cifra Club, fetches
+// /song by { artist, title } searches Ultimate Guitar, Cifra Club and Chordie, fetches
 // the top couple of matches from EACH (so a wrong top pick doesn't silently
 // win), and returns them all as `candidates` for the client to preview and
 // pick from -- it never guesses on the user's behalf. /song by { url } fetches
@@ -48,6 +48,10 @@ const SONG_RATE_MAX = 40; // upstream chord-sheet fetches...
 const SONG_RATE_WINDOW_MS = 60 * 60 * 1000; // ...per client IP per hour (cache hits don't count)
 const SCRAPE_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
+
+// Chordie serves automated clients (robots.txt: "Allow: /"), so it simply gets
+// told what we are instead of a browser UA.
+const CHORDIE_UA = "guitar-songsheet/1.0";
 
 const JAM_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"; // no 0/O/1/I/L -- easy to read aloud
 const JAM_CREATE_MAX = 20; // /jam/create attempts...
@@ -204,7 +208,7 @@ async function logout(env, { token }) {
 // offer as candidates -- and a hard cap across all sources combined, so one
 // click never fans out into an unbounded pile of upstream requests.
 const CANDIDATES_PER_SOURCE = 2;
-const MAX_CANDIDATES = 5;
+const MAX_CANDIDATES = 6;
 
 async function song(env, body, request) {
   const artist = String((body && body.artist) || "").trim();
@@ -217,6 +221,16 @@ async function song(env, body, request) {
   return url
     ? await fetchSingleUrl(env, ip, url, refresh)
     : await fetchCandidates(env, ip, artist, title, refresh);
+}
+
+// "Not found" and "the sites turned us away" need different next steps from
+// the user, so say which one it was.
+function fetchFailure(tried) {
+  const refused = tried.filter((t) => /HTTP (401|403|429|451)\b|blocked/.test(t)).length;
+  if (!refused) return "Couldn't find a chord sheet for this song.";
+  return refused === tried.length
+    ? "The chord sites are refusing automatic requests right now."
+    : "No chord sheet found, and some chord sites are refusing automatic requests right now.";
 }
 
 async function fetchSingleUrl(env, ip, url, refresh) {
@@ -256,7 +270,7 @@ async function fetchSingleUrl(env, ip, url, refresh) {
 
   await env.DB.prepare("INSERT INTO fetch_attempts (ip, ts) VALUES (?, ?)").bind(ip, Date.now()).run();
 
-  if (!result) return json({ error: "Couldn't fetch a chord sheet for this song.", tried }, 502);
+  if (!result) return json({ error: fetchFailure(tried), tried }, 502);
 
   await env.DB
     .prepare(
@@ -317,6 +331,14 @@ async function fetchCandidates(env, ip, artist, title, refresh) {
         }),
       label: (h) => h.dns + "/" + h.url,
     },
+    // Added Dec 2026, when Ultimate Guitar and Cifra Club both started
+    // answering every Worker request with a 403.
+    {
+      name: "chordie",
+      search: () => chordieSearch(artist, title),
+      fetch: (h) => chordieFromUrl(h.url, h),
+      label: (h) => h.url,
+    },
   ];
 
   const perSource = await Promise.all(
@@ -355,7 +377,7 @@ async function fetchCandidates(env, ip, artist, title, refresh) {
 
   await env.DB.prepare("INSERT INTO fetch_attempts (ip, ts) VALUES (?, ?)").bind(ip, Date.now()).run();
 
-  if (!candidates.length) return json({ error: "Couldn't fetch a chord sheet for this song.", tried }, 502);
+  if (!candidates.length) return json({ error: fetchFailure(tried), tried }, 502);
 
   await env.DB
     .prepare(
@@ -908,6 +930,123 @@ function cifraclubContentToText(pre) {
     .trim();
 }
 
+/* ---- source: Chordie ----
+   Server-rendered pages. A song page with ?mode=chordpro carries the whole
+   sheet as ChordPro in <pre class="chordpro">, nearly what the app reads. */
+
+const CHORDIE = "https://www.chordie.com";
+
+async function chordieSearch(artist, title) {
+  const cleanedTitle = cleanTitle(title);
+  const q = [artist, cleanedTitle].filter(Boolean).join(" ");
+  const html = await getHtml(CHORDIE + "/results.php?q=" + encodeURIComponent(q), 1, CHORDIE_UA);
+  const wantTitle = normKey(cleanedTitle);
+  const wantArtist = normKey(artist);
+  const hits = [];
+  const re = /<a\b[^>]*href="(\/source-songs\/\d+\/)"[^>]*>([\s\S]*?)<\/a>/g;
+  let m;
+  while ((m = re.exec(html))) {
+    const url = CHORDIE + m[1];
+    const spans = [...m[2].matchAll(/<span[^>]*>([^<]*)<\/span>/g)].map((x) => htmlDecode(x[1]).trim());
+    if (!spans[0] || hits.some((h) => h.url === url)) continue;
+    const hit = { url, title: spans[0], artist: spans[1] || "" };
+    hit._titleScore = tokenOverlap(wantTitle, normKey(cleanTitle(hit.title)));
+    hit._artistScore = wantArtist ? tokenOverlap(wantArtist, normKey(hit.artist)) : 1;
+    // Its search also matches on lyrics, so unrelated songs are common.
+    if (hit._titleScore >= 0.5 && hit._artistScore > 0) hits.push(hit);
+  }
+  if (!hits.length) throw new Error("no chord results");
+  hits.sort((a, b) => (b._titleScore * 2 + b._artistScore) - (a._titleScore * 2 + a._artistScore));
+  return hits;
+}
+
+async function chordieFromUrl(pageUrl, fallback) {
+  fallback = fallback || {};
+  const u = new URL(pageUrl);
+  u.searchParams.set("mode", "chordpro");
+  const html = await getHtml(u.toString(), 1, CHORDIE_UA);
+  const pre = html.match(/<pre[^>]*class="chordpro"[^>]*>([\s\S]*?)<\/pre>/i);
+  if (!pre) throw new Error("no chord sheet on page");
+  // Some of its entries have a curly apostrophe garbled into U+FFFD + "??".
+  const text = htmlDecode(pre[1].replace(/<[^>]+>/g, "")).replace(/\ufffd\?\?/g, "'");
+  const directive = (re) => ((text.match(re) || [])[1] || "").trim();
+  const meta = {
+    title: directive(/\{(?:t|title):([^}]*)\}/i) || fallback.title || "",
+    artist: directive(/\{(?:st|subtitle|artist):([^}]*)\}/i) || fallback.artist || "",
+  };
+  const bodyText = chordieToText(text);
+  // Many entries are mostly tablature; next to nothing is left of those.
+  if ((bodyText.match(/\[[A-G][^\]\s-]{0,9}\]/g) || []).length < 12) throw new Error("no usable chords in sheet");
+  return {
+    raw: "{title: " + meta.title + "}\n{artist: " + meta.artist + "}\n" + bodyText + "\n",
+    meta,
+    url: pageUrl,
+  };
+}
+
+const ROMAN_FRETS = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"];
+const CHORDIE_SECTION =
+  /^(intro|verse|chorus|pre[-\s]?chorus|bridge|outro|refrain|interlude|instrumental|solo|hook|coda|ending|break)\b.{0,12}$/i;
+
+function chordieToText(text) {
+  const out = [];
+  let pending = ""; // a chord on a line of its own, waiting for its lyric line
+  let capo = "";
+  const flush = () => {
+    if (pending) out.push(pending);
+    pending = "";
+  };
+  const lines = text
+    .replace(/\r\n?/g, "\n")
+    .replace(/\{(?:sot|start_of_tab)[^}]*\}[\s\S]*?\{(?:eot|end_of_tab)\}/gi, "")
+    .split("\n");
+  for (const raw of lines) {
+    // Every line carries one leading space of markup indentation.
+    const line = raw.replace(/^ /, "").replace(/\s+$/, "");
+    const d = line.match(/^\s*\{([a-z_]+):?\s*([^}]*)\}$/i);
+    if (d) {
+      const name = d[1].toLowerCase();
+      const val = d[2].trim();
+      if (name === "capo") {
+        const n = ROMAN_FRETS.indexOf(val.toUpperCase());
+        capo = n > 0 ? String(n) : (val.match(/\d+/) || [""])[0];
+      } else if (/^(c|ci|comment|comment_italic)$/.test(name)) {
+        // The app shows a comment as a section heading; only keep real ones,
+        // not the transcriber's notes.
+        if (CHORDIE_SECTION.test(val)) {
+          flush();
+          out.push("[" + val.replace(/:$/, "") + "]");
+        }
+      } else if (/^(soc|eoc|start_of_chorus|end_of_chorus)$/.test(name)) {
+        flush();
+        out.push("{" + name + "}");
+      }
+      continue;
+    }
+    if (!line.trim()) {
+      flush();
+      if (out.length && out[out.length - 1] !== "") out.push("");
+      continue;
+    }
+    // "[E]" alone above "Can you ..." is the chord on that line's first word.
+    // (Left alone, the app would read the lone "[E]" as an empty heading.)
+    if (/^\s*\[[^\]]+\]\s*$/.test(line)) {
+      flush();
+      pending = line.trim();
+      continue;
+    }
+    if (pending) {
+      out.push(/^\s*\[/.test(line) ? pending + " " + line.trim() : pending + line.trim());
+      pending = "";
+    } else {
+      out.push(line);
+    }
+  }
+  flush();
+  const body = out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  return (capo ? "{capo: " + capo + "}\n\n" : "\n") + body;
+}
+
 /* ---- shared scraping helpers ---- */
 
 function sourcesForUrl(url) {
@@ -918,6 +1057,8 @@ function sourcesForUrl(url) {
     return [{ name: "e-chords", run: () => echordsFromUrl(url, {}) }];
   if (u.includes("cifraclub.com"))
     return [{ name: "cifraclub", run: () => cifraclubFromUrl(url, {}) }];
+  if (u.includes("chordie.com"))
+    return [{ name: "chordie", run: () => chordieFromUrl(url, {}) }];
   return [
     { name: "ultimate-guitar", run: () => ugFromUrl(url, {}) },
     { name: "cifraclub", run: () => cifraclubFromUrl(url, {}) },
@@ -930,11 +1071,11 @@ function sourcesForUrl(url) {
 // included) sometimes rate-limits that shared range harder than it would a
 // single residential visitor -- one request in the ordinary rate, the next
 // a 429. A short retry absorbs that without the user ever seeing it.
-async function getHtml(pageUrl, attempt) {
+async function getHtml(pageUrl, attempt, userAgent) {
   attempt = attempt || 1;
   const res = await fetch(pageUrl, {
     headers: {
-      "User-Agent": SCRAPE_UA,
+      "User-Agent": userAgent || SCRAPE_UA,
       Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       // Cifra Club localizes both UI chrome and some user-submitted section
       // labels by request language; without this a Worker's geo-routed
@@ -947,7 +1088,7 @@ async function getHtml(pageUrl, attempt) {
   });
   if (res.status === 429 && attempt < 3) {
     await sleep(500 * attempt);
-    return getHtml(pageUrl, attempt + 1);
+    return getHtml(pageUrl, attempt + 1, userAgent);
   }
   if (!res.ok) throw new Error("HTTP " + res.status);
   return await res.text();

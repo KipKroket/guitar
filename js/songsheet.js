@@ -2264,6 +2264,7 @@
     if (name === "ultimate-guitar") return "Ultimate Guitar";
     if (name === "cifraclub") return "Cifra Club";
     if (name === "e-chords") return "e-chords";
+    if (name === "chordie") return "Chordie";
     return name || "";
   }
 
