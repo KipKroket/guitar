@@ -2615,6 +2615,10 @@ body[data-instrument="piano"] .seg__btn--tuner { display: none; }
 }
 .ui-pick span { color: var(--ink-soft); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; }
 .ui-pick.is-active { border-color: var(--amber); }
+.spotify-pick { align-items: center; }
+.spotify-pick b, .spotify-pick small { overflow-wrap: anywhere; }
+.spotify-pick__form { display: flex; gap: 0.5rem; align-items: center; }
+.spotify-pick__form input { flex: 1; min-width: 0; font-size: 1rem; }
 .ui-row--range { flex-direction: column; align-items: stretch; gap: 0.4rem; }
 .ui-row--range .ui-row__text { flex-direction: row; justify-content: space-between; }
 .ui-switch {

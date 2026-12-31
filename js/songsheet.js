@@ -2253,6 +2253,15 @@
           });
           body.appendChild(auto);
         }
+        const sp = window.GuitarSpotify;
+        if (sp && sp.isLoggedIn && sp.isLoggedIn()) {
+          body.appendChild(el("h3", "ui-sheet__sub", "Spotify"));
+          const song = state.song;
+          const version = el("button", "songsheet__btn songsheet__btn--sm", song.spotifyTrackPicked ? "Change version (chosen by you)" : "Wrong version? Choose it yourself");
+          version.type = "button";
+          version.addEventListener("click", () => sp.openVersionPicker(song));
+          body.appendChild(version);
+        }
       },
     });
   }

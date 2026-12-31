@@ -431,6 +431,7 @@
     const token = await getValidToken();
     if (!token) return null;
     if (song.spotifyTrackId) {
+      if (song.spotifyTrackPicked) return song.spotifyTrackId; // the user's own choice
       if (await cachedIdLooksRight(song, token)) return song.spotifyTrackId;
       song.spotifyTrackId = null;
     }
@@ -465,6 +466,121 @@
       window.GuitarLibrary.setSongField(song.id, { spotifyTrackId: best.id });
     }
     return best.id;
+  }
+
+  /* ---- Picking the version by hand (Aa -> Spotify version) ----
+     For the rare song where the automatic match is another recording than the
+     one wanted. Only searches Spotify's catalogue: nothing starts playing and
+     no device is touched until a version is picked while Spotify is loaded. */
+  function setTrack(song, id, picked) {
+    const patch = { spotifyTrackId: id, spotifyTrackPicked: picked };
+    Object.assign(song, patch);
+    if (window.GuitarLibrary && window.GuitarLibrary.setSongField) {
+      window.GuitarLibrary.setSongField(song.id, patch);
+    }
+    // Already loaded: swap the recording (still inside the tap).
+    const dock = window.GuitarAudioDock;
+    if (dock && dock.isNowPlaying("spotify")) {
+      dock.hideNowPlaying();
+      dock.startSource("spotify");
+    }
+  }
+
+  async function findVersions(song, query) {
+    const token = await getValidToken();
+    if (!token) throw new Error("Log in to Spotify again first (♪ → Spotify).");
+    const link = query.match(/track[/:]([A-Za-z0-9]{22})/);
+    if (link) {
+      const res = await fetch("https://api.spotify.com/v1/tracks/" + link[1], {
+        headers: { Authorization: "Bearer " + token },
+      });
+      const t = res.ok ? await res.json().catch(() => null) : null;
+      return t && t.id ? [t] : [];
+    }
+    const lists = await Promise.all([
+      searchTracks(token, query),
+      searchTracks(token, `track:"${song.title || ""}"`),
+    ]);
+    const seen = new Set();
+    // The second list is only there to widen the song's own search.
+    const own = query === defaultQuery(song);
+    return lists[0].concat(own ? lists[1] : []).filter((t) => t && !seen.has(t.id) && seen.add(t.id));
+  }
+  function defaultQuery(song) {
+    return `${song.artist || ""} ${song.title || ""}`.trim();
+  }
+
+  function openVersionPicker(song) {
+    window.GuitarUI.openSheet({
+      title: "Spotify version",
+      render(body, api) {
+        const form = el("form", "spotify-pick__form");
+        const input = el("input", "custom-song__input");
+        input.type = "text";
+        input.value = defaultQuery(song);
+        input.setAttribute("aria-label", "Search Spotify or paste a track link");
+        const go = el("button", "songsheet__btn songsheet__btn--sm", "Search");
+        go.type = "submit";
+        form.appendChild(input);
+        form.appendChild(go);
+        body.appendChild(form);
+        body.appendChild(el("p", "ui-sheet__text", "Not listed? Paste the song's Spotify link here."));
+        const list = el("div", "ui-picks");
+        body.appendChild(list);
+
+        let seq = 0;
+        async function run() {
+          const my = ++seq;
+          const query = input.value.trim();
+          if (!query) return;
+          list.textContent = "";
+          list.appendChild(el("p", "ui-sheet__text", "Searching…"));
+          let items = [];
+          let message = "Nothing found.";
+          try {
+            items = await findVersions(song, query);
+          } catch (e) {
+            message = (e && e.message) || "Couldn't reach Spotify.";
+          }
+          if (my !== seq) return;
+          list.textContent = "";
+          if (!items.length) list.appendChild(el("p", "ui-sheet__text", message));
+          items.forEach((t) => {
+            const b = el("button", "ui-pick spotify-pick" + (t.id === song.spotifyTrackId ? " is-active" : ""));
+            b.type = "button";
+            const text = el("div", "ui-row__text");
+            text.appendChild(el("b", null, t.name));
+            text.appendChild(el("small", null, (t.artists || []).map((a) => a.name).join(", ")));
+            const album = t.album || {};
+            const year = String(album.release_date || "").slice(0, 4);
+            text.appendChild(el("small", null, [album.name, year].filter(Boolean).join(" · ")));
+            b.appendChild(text);
+            b.appendChild(el("span", null, formatTime(t.duration_ms)));
+            b.addEventListener("click", () => {
+              api.close();
+              setTrack(song, t.id, true);
+            });
+            list.appendChild(b);
+          });
+        }
+        form.addEventListener("submit", (e) => {
+          e.preventDefault();
+          input.blur();
+          run();
+        });
+
+        if (song.spotifyTrackPicked) {
+          const auto = el("button", "songsheet__btn songsheet__btn--sm", "Let the app choose again");
+          auto.type = "button";
+          auto.addEventListener("click", () => {
+            api.close();
+            setTrack(song, null, false);
+          });
+          body.appendChild(auto);
+        }
+        run();
+      },
+    });
   }
 
   function sleep(ms) {
@@ -872,5 +988,5 @@
   function togglePlay() {
     if (player) player.togglePlay().catch(() => {});
   }
-  window.GuitarSpotify = { stop, pause, seekTo, getPosition, getSourceKey, getDuration, isPlaying, togglePlay, isLoggedIn };
+  window.GuitarSpotify = { stop, pause, seekTo, getPosition, getSourceKey, getDuration, isPlaying, togglePlay, isLoggedIn, openVersionPicker };
 })();
