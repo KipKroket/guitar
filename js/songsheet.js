@@ -24,6 +24,8 @@
   // any sheet record) so it's kept in its own tiny localStorage key.
   const SCROLL_SPEED_KEY = "guitar-autoscroll-speed";
   const SHOW_CHORDS_KEY = "guitar-show-chords";
+  // "1" while the user has picked "Fixed tempo" over following a recording.
+  const FIXED_TEMPO_KEY = "guitar-fixed-tempo";
 
   // Same Cloudflare Worker as js/sync.js (SYNC_URL), plus the /song route:
   // it scrapes a chord sheet, caches it, and hands back the same "chords
@@ -638,6 +640,28 @@
     if (window.GuitarLibrary && window.GuitarLibrary.setSongField) {
       window.GuitarLibrary.setSongField(state.song.id, { scrollSpeed: level });
     }
+  }
+
+  // Fixed tempo or following the recording: remembered on this device, for all
+  // songs, so the play button never starts Spotify (and takes the music away
+  // from another speaker) until the user picks "Follow audio" again.
+  function fixedTempoPref() {
+    try {
+      return localStorage.getItem(FIXED_TEMPO_KEY) === "1";
+    } catch (e) {
+      return false;
+    }
+  }
+  function setFixedTempo(on) {
+    state.autoscroll.forceManual = on;
+    state.autoscroll.on = false;
+    stopAutoscroll();
+    try {
+      localStorage.setItem(FIXED_TEMPO_KEY, on ? "1" : "0");
+    } catch (e) {
+      /* fine to just not remember it */
+    }
+    renderTransport();
   }
 
   function levelToPxPerSec(level) {
@@ -1728,8 +1752,9 @@
      Play normally means "play the song's recording and let the sheet follow
      it": it starts the recording when none is loaded, and plays or pauses it
      once there is one. Only when there is no recording, no timing was found,
-     or "Fixed tempo" was picked, play scrolls at a fixed speed instead (the
-     slider in the pace area). ---- */
+     or "Fixed tempo" was picked (possible before anything is loaded), play
+     scrolls at a fixed speed instead (the slider in the pace area) and leaves
+     Spotify / YouTube alone. ---- */
 
   let transportRow = null;
   let transportAudioBtn = null;
@@ -1815,7 +1840,7 @@
         togglePlayback();
         return;
       }
-      if (!audioLoaded() && !state.autoscroll.on) {
+      if (!audioLoaded() && !state.autoscroll.on && !state.autoscroll.forceManual) {
         // Nothing loaded yet: start the song's own recording; the sheet follows it.
         const src = autoSource();
         if (src) {
@@ -1836,17 +1861,17 @@
     transportRow.appendChild(play);
 
     const pace = el("div", "transport__pace");
-    const canFollow = hasSyncAvailable();
+    const fixed = state.autoscroll.forceManual;
+    const loaded = audioLoaded();
+    // What play would start right now, when nothing is loaded yet.
+    const willStart = !loaded && !fixed && !state.autoscroll.on ? autoSource() : null;
     // Small text switch between the two modes, only when both are possible.
     const modeLink = (label, forceManual) => {
       const b = el("button", "transport__mode", label);
       b.type = "button";
       b.addEventListener("click", (e) => {
         e.stopPropagation();
-        state.autoscroll.forceManual = forceManual;
-        if (forceManual) state.autoscroll.on = false;
-        stopAutoscroll();
-        renderTransport();
+        setFixedTempo(forceManual);
       });
       return b;
     };
@@ -1859,15 +1884,22 @@
       // The recording is loaded and its timing is still being looked up.
       const head = el("div", "transport__pace-head");
       head.appendChild(el("span", "transport__pace-label", "Looking up timing…"));
+      head.appendChild(modeLink("Fixed tempo", true));
+      pace.appendChild(head);
+    } else if (willStart) {
+      const head = el("div", "transport__pace-head");
+      head.appendChild(el("span", "transport__pace-label", willStart === "spotify" ? "Plays Spotify" : "Plays YouTube"));
+      head.appendChild(modeLink("Fixed tempo", true));
       pace.appendChild(head);
     } else {
       const head = el("div", "transport__pace-head");
       let label = "Scroll speed";
-      if (canFollow) label = "Fixed tempo";
-      else if (audioLoaded() && T && (T.status === "none" || T.status === "error")) label = "Fixed tempo · no timing";
+      if (fixed) label = "Fixed tempo";
+      else if (loaded && T && (T.status === "none" || T.status === "error")) label = "Fixed tempo · no timing";
       head.appendChild(el("span", "transport__pace-label", label));
-      if (canFollow) head.appendChild(modeLink(active && active.practice ? "Follow timing" : "Follow audio", false));
-      else if (audioLoaded() && T && (T.status === "none" || T.status === "error") && T.note !== "nosheet") {
+      if (fixed) {
+        if (loaded || autoSource()) head.appendChild(modeLink(active && active.practice ? "Follow timing" : "Follow audio", false));
+      } else if (loaded && T && (T.status === "none" || T.status === "error") && T.note !== "nosheet") {
         const retry = el("button", "transport__mode", "Try again");
         retry.type = "button";
         retry.addEventListener("click", (e) => {
@@ -2050,7 +2082,7 @@
 
         const head = el("h3", "ui-sheet__sub", "Scrolling");
         body.appendChild(head);
-        if (hasSyncAvailable()) {
+        if (audioLoaded() || autoSource()) {
           const seg = el("div", "seg");
           seg.setAttribute("role", "group");
           seg.setAttribute("aria-label", "Scroll mode");
@@ -2062,9 +2094,8 @@
             b.type = "button";
             b.setAttribute("aria-pressed", !!state.autoscroll.forceManual === forceManual ? "true" : "false");
             b.addEventListener("click", () => {
-              state.autoscroll.forceManual = forceManual;
+              if (!!state.autoscroll.forceManual !== forceManual) setFixedTempo(forceManual);
               Array.from(seg.children).forEach((c) => c.setAttribute("aria-pressed", c === b ? "true" : "false"));
-              renderTransport();
             });
             seg.appendChild(b);
           });
@@ -2129,7 +2160,7 @@
       calibrating: false, // "tap the line you hear" quick fix is armed
       norms: [],
       normsRaw: null,
-      autoscroll: { on: false, speed: songScrollSpeed(song), forceManual: false },
+      autoscroll: { on: false, speed: songScrollSpeed(song), forceManual: fixedTempoPref() },
       playAlong: { on: false, index: 0, steps: null, detector: null, error: null },
     };
     migrateFetchedSheet();
