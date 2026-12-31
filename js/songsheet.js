@@ -703,7 +703,7 @@
     const key = state.inst + "|" + song.id;
     const hash = AS.hashLine(norms.join("|"));
     const st = lsGet(TEMPO_KEY, {})[key];
-    if (st && st.h === hash && Array.isArray(st.p)) {
+    if (st && st.v === 2 && st.h === hash && Array.isArray(st.p)) {
       E.points = st.p.map((p) => ({ ms: p[0], line: p[1] }));
       E.dur = st.dur || 0;
       E.ready = true;
@@ -711,23 +711,23 @@
     }
     const lib = window.GuitarLibrary;
     const dur = lib && lib.getTrackDuration ? await lib.getTrackDuration(song.id) : 0;
-    let cands = null;
+    let found = null;
     try {
-      cands = await AS.lookup(song.artist, song.title);
+      found = await AS.find(song.artist, song.title, norms, dur);
     } catch (e) {
       /* unreachable -- the length alone will do for now, asked again next time */
     }
     if (state !== mine || state.est !== E) return;
-    const best = cands && cands.length ? AS.choose(AS.rank(cands, dur), norms, 0, 3) : null;
+    const best = found && found.choice;
     if (best && best.map.pct >= 0.5) {
       const pts = AS.forwardPoints(best.map.anchors);
       if (pts.length >= 4) E.points = pts;
     }
     E.dur = dur || (best && best.cand.duration) || 0;
     E.ready = E.points.length > 0 || E.dur > 0;
-    if (!E.ready || !cands) return;
+    if (!E.ready || !found) return;
     const all = lsGet(TEMPO_KEY, {});
-    all[key] = { h: hash, p: E.points.map((p) => [p.ms, p.line]), dur: E.dur, at: Date.now() };
+    all[key] = { v: 2, h: hash, p: E.points.map((p) => [p.ms, p.line]), dur: E.dur, at: Date.now() };
     const keys = Object.keys(all);
     if (keys.length > 300) {
       keys.sort((a, b) => (all[a].at || 0) - (all[b].at || 0));
@@ -1358,6 +1358,9 @@
   function loadStoredTiming(norms) {
     const st = lsGet(TIMING_KEY, {})[timingKey()];
     if (!st || !Array.isArray(st.a) || st.a.length < 2) return null;
+    // Found before the wider search existed (Build 88) and fits only part of
+    // the sheet: look once more.
+    if (!st.wide && st.stats && st.stats.coverage < AS.GOOD_COVERAGE) return null;
     let bad = 0;
     st.a.forEach((a) => {
       if (!norms[a[1]] || AS.hashLine(norms[a[1]]) !== a[2]) bad++;
@@ -1373,6 +1376,7 @@
       a: T.anchors.map((a) => [a.ms, a.line, a.h]),
       off: T.offsetMs,
       touched: T.touched,
+      wide: 1,
       diff: T.durDiff,
       lrc: c ? { artist: c.artistName, name: c.trackName, duration: c.duration } : (T.stored && T.stored.lrc) || null,
       stats: T.map ? { pct: T.map.pct, coverage: T.map.coverage, jumps: T.map.jumps, lrcLines: T.map.lrcLines } : (T.stored && T.stored.stats) || null,
@@ -1437,9 +1441,11 @@
     T.stored = null;
     renderTiming();
     renderTransport();
-    let cands;
+    let found;
     try {
-      cands = await AS.lookup(song.artist, song.title);
+      const sp = window.GuitarSpotify;
+      const artists = T.key.indexOf("spotify:") === 0 && sp && sp.getArtists ? sp.getArtists() : [];
+      found = await AS.find(song.artist, song.title, norms, T.durMs / 1000, { artists });
     } catch (e) {
       if (state !== mine || state.timing !== T) return;
       T.status = "error";
@@ -1449,15 +1455,15 @@
       return;
     }
     if (state !== mine || state.timing !== T) return;
-    if (!cands.length) {
+    if (!found.choice) {
       T.status = "none";
       T.note = "notfound";
       renderTiming();
       renderTransport();
       return;
     }
-    T.ranked = AS.rank(cands, T.durMs / 1000);
-    applyChoice(AS.choose(T.ranked, norms, 0, 3));
+    T.ranked = found.ranked;
+    applyChoice(found.choice);
   }
 
   // The sheet's lines were renumbered or reworded: the anchors no longer

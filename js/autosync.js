@@ -148,9 +148,12 @@
       const q2 = LRCLIB + "search?" + new URLSearchParams({ q: artist + " " + cleanTitle(title) });
       found = strictSynced(await fetchJson(q2, opts), artist, title);
     }
-    // identical timing files add nothing
+    return distinct(found);
+  }
+  // Identical timing files add nothing; the first of each is kept.
+  function distinct(list) {
     const seen = new Set();
-    return found.filter((c) => {
+    return list.filter((c) => {
       const k = c.syncedLyrics.trim();
       if (seen.has(k)) return false;
       seen.add(k);
@@ -268,6 +271,50 @@
     return best;
   }
 
+  // Below this share of the sheet's lines timed, a better version may exist.
+  const GOOD_COVERAGE = 0.8;
+
+  // Looks a song up and picks the version for this sheet. LRCLIB returns at
+  // most 20 hits, so a duet or bilingual mix filed under "A & B" can be crowded
+  // out by the solo version, whose timing then only fits part of the sheet
+  // (Holiday in Spain, BLØF & Counting Crows). When the pick leaves much of
+  // the sheet untimed (or is another length, a live version say), search wider
+  // and switch only if clearly more lines fit or the length does.
+  // opts.artists: every artist of the recording, when the player knows them.
+  // Returns { ranked, choice }; choice is null when nothing was found.
+  async function find(artist, title, sheet, durSec, opts) {
+    const narrow = rank(await lookup(artist, title, opts), durSec);
+    const first = choose(narrow, sheet, 0, 3);
+    // How far a version's length is from the recording's (0 when unknown).
+    const lenOff = (c) => (durSec && c.cand.duration ? Math.abs(c.cand.duration - durSec) : 0);
+    if (first && first.map.coverage >= GOOD_COVERAGE && lenOff(first) <= 5) return { ranked: narrow, choice: first };
+    const names = [artist].concat((opts && opts.artists) || []).filter(Boolean);
+    const base = cleanTitle(title);
+    const queries = [{ track_name: base }, { q: base + " " + Array.from(new Set(names)).join(" ") }];
+    const lists = await Promise.all(
+      queries.map((q) => fetchJson(LRCLIB + "search?" + new URLSearchParams(q), opts).catch(() => []))
+    );
+    const wide = [].concat(...lists).filter(
+      (r) => r && r.syncedLyrics && titleOk(title, r.trackName) && names.some((n) => artistOk(n, r.artistName))
+    );
+    const ranked = distinct(rank(wide, durSec));
+    let other = choose(ranked, sheet, 0, 12);
+    if (!other || other.map.pct < 0.5) return { ranked: narrow, choice: first };
+    // Of the versions that fit the sheet about equally well, take the one
+    // closest in length to the recording (they are ranked by that).
+    for (let i = 0; i < other.index; i++) {
+      const map = mapCandidate(ranked[i], sheet);
+      if (map.pct >= 0.5 && map.coverage >= other.map.coverage - 0.05) {
+        other = { index: i, cand: ranked[i], map };
+        break;
+      }
+    }
+    const usable = first && first.map.pct >= 0.5;
+    const fitsMore = usable && other.map.coverage >= first.map.coverage + 0.1;
+    const fitsLength = usable && lenOff(first) > 5 && lenOff(other) <= 5 && other.map.coverage >= first.map.coverage - 0.1;
+    return !usable || fitsMore || fitsLength ? { ranked, choice: other } : { ranked: narrow, choice: first };
+  }
+
   /* ---------- position -> sheet line ---------- */
   // anchors are sorted by ms. Returns the sheet line that has most recently
   // started at time t (ms), and the index of that anchor, or at = -1 while
@@ -323,5 +370,5 @@
     return best;
   }
 
-  return { forwardPoints, fitSpeed, norm, cleanTitle, hashLine, sim, parseLrc, lookup, fetchJson, matchLines, mapCandidate, rank, choose, currentLine, artistOk, titleOk };
+  return { forwardPoints, fitSpeed, norm, cleanTitle, hashLine, sim, parseLrc, lookup, fetchJson, matchLines, mapCandidate, rank, choose, find, GOOD_COVERAGE, currentLine, artistOk, titleOk };
 });

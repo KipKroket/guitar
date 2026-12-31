@@ -985,8 +985,13 @@
   function isPlaying() {
     return !!(lastState && !lastState.paused);
   }
+  // Every artist of the loaded track (a duet has more than the library knows).
+  function getArtists() {
+    const cur = lastState && lastState.track_window && lastState.track_window.current_track;
+    return ((cur && cur.artists) || []).map((a) => a.name).filter(Boolean);
+  }
   function togglePlay() {
     if (player) player.togglePlay().catch(() => {});
   }
-  window.GuitarSpotify = { stop, pause, seekTo, getPosition, getSourceKey, getDuration, isPlaying, togglePlay, isLoggedIn, openVersionPicker };
+  window.GuitarSpotify = { stop, pause, seekTo, getPosition, getSourceKey, getDuration, isPlaying, togglePlay, isLoggedIn, openVersionPicker, getArtists };
 })();
