@@ -609,13 +609,17 @@
   /* ================================================================
      Autoscroll -- scrolls the enclosing overlay (not the panel itself)
      at a steady speed while the sheet is on screen. Speed is a small
-     1-10 "level" mapped to px/s; the level is remembered, the on/off
+     0.5-10 "level" (steps of 0.1) mapped to px/s; the level is remembered, the on/off
      state is not (a reopened sheet always starts stopped).
      ================================================================ */
 
+  const MIN_SPEED = 0.5;
+  const MAX_SPEED = 10;
+  const SPEED_STEP = 0.1;
+
   function loadScrollSpeed() {
-    const v = parseInt(localStorage.getItem(SCROLL_SPEED_KEY), 10);
-    return v >= 1 && v <= 10 ? v : 4;
+    const v = parseFloat(localStorage.getItem(SCROLL_SPEED_KEY));
+    return v >= MIN_SPEED && v <= MAX_SPEED ? v : 4;
   }
   function saveScrollSpeed(level) {
     try {
@@ -628,9 +632,16 @@
   // rides along with backup and sync like the backing-track link does); the
   // last speed used anywhere is only the starting point for a song that has
   // none yet.
-  function songScrollSpeed(song) {
+  // Until the user sets one, the speed is estimated (see tickEstimate).
+  function hasOwnSpeed(song) {
     const v = song && song.scrollSpeed;
-    return Number.isInteger(v) && v >= 1 && v <= 10 ? v : loadScrollSpeed();
+    return typeof v === "number" && v >= MIN_SPEED && v <= MAX_SPEED;
+  }
+  function songScrollSpeed(song) {
+    return hasOwnSpeed(song) ? song.scrollSpeed : loadScrollSpeed();
+  }
+  function fmtSpeed(level) {
+    return level.toFixed(1);
   }
   function persistScrollSpeed() {
     if (!state) return;
@@ -665,7 +676,112 @@
   }
 
   function levelToPxPerSec(level) {
-    return level * 8; // 8..80 px/s
+    return level * 8; // 4..80 px/s
+  }
+
+  /* ---- Estimated tempo -------------------------------------------------------
+     A starting value for the fixed tempo of a song the user hasn't set one
+     for. LRCLIB says when each line is sung, the rendered sheet says how far
+     down that line is, and AS.fitSpeed() finds the steady speed that keeps
+     the two together best. Without usable timing the song's length spreads
+     the sheet evenly. Needs no recording: Spotify is never touched. The line
+     times are kept on this device; the speed itself is worked out again
+     whenever the layout changes, since it depends on screen and wrapping. ---- */
+  const TEMPO_KEY = "guitar-tempo-estimate";
+
+  function ensureEstimate() {
+    if (!state || !state.record || state.autoscroll.own) return;
+    if (state.est && state.est.raw === state.record.raw) return;
+    lookupEstimate();
+  }
+
+  async function lookupEstimate() {
+    const mine = state;
+    const song = state.song;
+    const E = (state.est = { raw: state.record.raw, points: [], dur: 0, ready: false, size: "" });
+    const norms = sheetLineNorms();
+    const key = state.inst + "|" + song.id;
+    const hash = AS.hashLine(norms.join("|"));
+    const st = lsGet(TEMPO_KEY, {})[key];
+    if (st && st.h === hash && Array.isArray(st.p)) {
+      E.points = st.p.map((p) => ({ ms: p[0], line: p[1] }));
+      E.dur = st.dur || 0;
+      E.ready = true;
+      return;
+    }
+    const lib = window.GuitarLibrary;
+    const dur = lib && lib.getTrackDuration ? await lib.getTrackDuration(song.id) : 0;
+    let cands = null;
+    try {
+      cands = await AS.lookup(song.artist, song.title);
+    } catch (e) {
+      /* unreachable -- the length alone will do for now, asked again next time */
+    }
+    if (state !== mine || state.est !== E) return;
+    const best = cands && cands.length ? AS.choose(AS.rank(cands, dur), norms, 0, 3) : null;
+    if (best && best.map.pct >= 0.5) {
+      const pts = AS.forwardPoints(best.map.anchors);
+      if (pts.length >= 4) E.points = pts;
+    }
+    E.dur = dur || (best && best.cand.duration) || 0;
+    E.ready = E.points.length > 0 || E.dur > 0;
+    if (!E.ready || !cands) return;
+    const all = lsGet(TEMPO_KEY, {});
+    all[key] = { h: hash, p: E.points.map((p) => [p.ms, p.line]), dur: E.dur, at: Date.now() };
+    const keys = Object.keys(all);
+    if (keys.length > 300) {
+      keys.sort((a, b) => (all[a].at || 0) - (all[b].at || 0));
+      keys.slice(0, keys.length - 300).forEach((k) => delete all[k]);
+    }
+    lsSet(TEMPO_KEY, all);
+  }
+
+  // Every frame: turns the estimate into a speed once it is there, and again
+  // when the view got another size or the lines were rebuilt.
+  function tickEstimate(box) {
+    const E = state.est;
+    if (!E || !E.ready || state.autoscroll.own || E.raw !== state.record.raw) return;
+    const viewH = box.clientHeight;
+    const size = box.clientWidth + "x" + viewH;
+    if (!viewH || (E.size === size && E.panel === panel)) return;
+    E.size = size;
+    E.panel = panel;
+    const maxScroll = box.scrollHeight - viewH;
+    if (maxScroll <= 0) return;
+    const top = box.getBoundingClientRect().top - box.scrollTop;
+    const points = [];
+    E.points.forEach((p) => {
+      const line = lineElAt(p.line);
+      if (line) points.push({ ms: p.ms, y: line.getBoundingClientRect().top - top });
+    });
+    const unit = levelToPxPerSec(1);
+    let level;
+    if (points.length >= 4) {
+      level = AS.fitSpeed(points, maxScroll, viewH, MIN_SPEED * unit, MAX_SPEED * unit, SPEED_STEP * unit) / unit;
+    } else if (E.dur) {
+      level = maxScroll / E.dur / unit;
+    } else return;
+    state.autoscroll.speed = Math.max(MIN_SPEED, Math.min(MAX_SPEED, Math.round(level * 10) / 10));
+    state.autoscroll.estimated = true;
+    renderTransport();
+  }
+
+  // The slider was moved: from here on the speed is the user's own.
+  function setOwnSpeed(value) {
+    state.autoscroll.speed = Math.round(parseFloat(value) * 10) / 10;
+    state.autoscroll.own = true;
+    state.autoscroll.estimated = false;
+  }
+  // Back to the estimate, forgetting the song's own speed.
+  function useEstimate() {
+    state.autoscroll.own = false;
+    state.song.scrollSpeed = null;
+    if (window.GuitarLibrary && window.GuitarLibrary.setSongField) {
+      window.GuitarLibrary.setSongField(state.song.id, { scrollSpeed: null });
+    }
+    if (state.est) state.est.size = ""; // work the speed out again
+    ensureEstimate();
+    renderTransport();
   }
 
   let scrollRAF = null;
@@ -964,6 +1080,7 @@
       return;
     }
     const box = scrollContainer();
+    tickEstimate(box);
     const active = getActivePlayback();
     updateTimingFor(active);
     const T = state.timing;
@@ -1892,9 +2009,10 @@
       head.appendChild(modeLink("Fixed tempo", true));
       pace.appendChild(head);
     } else {
+      ensureEstimate();
       const head = el("div", "transport__pace-head");
-      let label = "Scroll speed";
-      if (fixed) label = "Fixed tempo";
+      let label = state.autoscroll.estimated ? "Auto tempo" : "Scroll speed";
+      if (fixed) label = state.autoscroll.estimated ? "Auto tempo" : "Fixed tempo";
       else if (loaded && T && (T.status === "none" || T.status === "error")) label = "Fixed tempo · no timing";
       head.appendChild(el("span", "transport__pace-label", label));
       if (fixed) {
@@ -1909,21 +2027,24 @@
         });
         head.appendChild(retry);
       }
-      const val = el("span", "transport__pace-val", String(state.autoscroll.speed));
+      const val = el("span", "transport__pace-val", fmtSpeed(state.autoscroll.speed));
       head.appendChild(val);
       pace.appendChild(head);
       const speed = el("input", "transport__slider");
       speed.type = "range";
-      speed.min = "1";
-      speed.max = "10";
-      speed.step = "1";
+      speed.min = String(MIN_SPEED);
+      speed.max = String(MAX_SPEED);
+      speed.step = String(SPEED_STEP);
       speed.value = String(state.autoscroll.speed);
       speed.setAttribute("aria-label", "Scroll speed");
       speed.addEventListener("input", () => {
-        state.autoscroll.speed = parseInt(speed.value, 10);
-        val.textContent = speed.value;
+        setOwnSpeed(speed.value);
+        val.textContent = fmtSpeed(state.autoscroll.speed);
       });
-      speed.addEventListener("change", persistScrollSpeed);
+      speed.addEventListener("change", () => {
+        persistScrollSpeed();
+        renderTransport(); // "Auto tempo" becomes "Fixed tempo"
+      });
       pace.appendChild(speed);
     }
     transportRow.appendChild(pace);
@@ -2104,18 +2225,18 @@
         const wrap = el("label", "ui-row ui-row--range");
         const top = el("div", "ui-row__text");
         top.appendChild(el("span", null, "Fixed tempo speed (this song)"));
-        const val = el("b", null, String(state.autoscroll.speed));
+        const val = el("b", null, fmtSpeed(state.autoscroll.speed));
         top.appendChild(val);
         wrap.appendChild(top);
         const speed = el("input", "transport__slider");
         speed.type = "range";
-        speed.min = "1";
-        speed.max = "10";
-        speed.step = "1";
+        speed.min = String(MIN_SPEED);
+        speed.max = String(MAX_SPEED);
+        speed.step = String(SPEED_STEP);
         speed.value = String(state.autoscroll.speed);
         speed.addEventListener("input", () => {
-          state.autoscroll.speed = parseInt(speed.value, 10);
-          val.textContent = speed.value;
+          setOwnSpeed(speed.value);
+          val.textContent = fmtSpeed(state.autoscroll.speed);
         });
         speed.addEventListener("change", () => {
           persistScrollSpeed();
@@ -2123,6 +2244,15 @@
         });
         wrap.appendChild(speed);
         body.appendChild(wrap);
+        if (state.autoscroll.own) {
+          const auto = el("button", "songsheet__btn songsheet__btn--sm", "Estimate the tempo for me");
+          auto.type = "button";
+          auto.addEventListener("click", () => {
+            useEstimate();
+            UI.close();
+          });
+          body.appendChild(auto);
+        }
       },
     });
   }
@@ -2157,10 +2287,11 @@
       candidates: null, // search results awaiting a pick, or null
       confirmRemove: false,
       timing: null, // automatic timing of the recording that is loaded, see updateTimingFor()
+      est: null, // estimated fixed tempo, see lookupEstimate()
       calibrating: false, // "tap the line you hear" quick fix is armed
       norms: [],
       normsRaw: null,
-      autoscroll: { on: false, speed: songScrollSpeed(song), forceManual: fixedTempoPref() },
+      autoscroll: { on: false, speed: songScrollSpeed(song), own: hasOwnSpeed(song), estimated: false, forceManual: fixedTempoPref() },
       playAlong: { on: false, index: 0, steps: null, detector: null, error: null },
     };
     migrateFetchedSheet();

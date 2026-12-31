@@ -709,11 +709,32 @@
     return Number.isFinite(v) && v >= 40 && v <= 260 ? v : null;
   }
 
+  // One request per song per visit: both the tempo and the length come from it.
+  const deezerTracks = new Map();
+  function deezerTrack(id) {
+    if (!deezerTracks.has(id)) {
+      const p = loadJsonp("https://api.deezer.com/track/" + id.slice(7) + "?output=jsonp");
+      p.catch(() => deezerTracks.delete(id));
+      deezerTracks.set(id, p);
+    }
+    return deezerTracks.get(id);
+  }
+  // Length of the song in seconds, 0 when unknown (js/songsheet.js).
+  async function getTrackDuration(id) {
+    if (!/^deezer:\d+$/.test(id || "")) return 0;
+    try {
+      const data = await deezerTrack(id);
+      return Number(data && data.duration) || 0;
+    } catch (err) {
+      return 0;
+    }
+  }
+
   // Resolves to a number, null (not known there) or undefined (couldn't ask).
   async function deezerBpm(id) {
     if (!/^deezer:\d+$/.test(id || "")) return null;
     try {
-      const data = await loadJsonp("https://api.deezer.com/track/" + id.slice(7) + "?output=jsonp");
+      const data = await deezerTrack(id);
       return validBpm(data && data.bpm);
     } catch (err) {
       return undefined;
@@ -1238,6 +1259,7 @@
     closeRequestSearch,
     getSong: (id) => findEntry(id),
     getDetailBpm: () => detailBpm,
+    getTrackDuration,
     sortedLibrary,
   };
 

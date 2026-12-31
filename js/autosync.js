@@ -286,5 +286,42 @@
     return { line: anchors[lo].line, at: lo };
   }
 
-  return { norm, cleanTitle, hashLine, sim, parseLrc, lookup, fetchJson, matchLines, mapCandidate, rank, choose, currentLine, artistOk, titleOk };
+  /* ---------- fixed scroll speed ---------- */
+  // Sung lines that move further down the sheet than any line before them, as
+  // {ms, line}. A chorus the sheet writes once jumps back, which a steady
+  // scroll can't follow, so repeats are left out.
+  function forwardPoints(anchors) {
+    const out = [];
+    let top = -1;
+    anchors.forEach((a) => {
+      if (a.line <= top) return;
+      top = a.line;
+      out.push({ ms: a.ms, line: a.line });
+    });
+    return out;
+  }
+  // The one speed (px/s) that keeps the most sung lines on screen, and among
+  // those the one that keeps them closest to 40% down the view, for a scroll
+  // that starts at the top of the sheet when the song starts.
+  // points: [{ms, y}], y measured from the top of the sheet.
+  function fitSpeed(points, maxScroll, viewH, min, max, step) {
+    let best = min, bestErr = Infinity;
+    const n = Math.round((max - min) / step);
+    for (let i = 0; i <= n; i++) {
+      const v = min + i * step;
+      let err = 0;
+      points.forEach((p) => {
+        const at = (p.y - Math.min(maxScroll, (v * p.ms) / 1000)) / viewH;
+        const off = Math.max(0, 0.02 - at, at - 0.92);
+        err += (off > 0 ? 1 + off : 0) + 0.5 * Math.min(1, (at - 0.4) * (at - 0.4));
+      });
+      if (err < bestErr) {
+        bestErr = err;
+        best = v;
+      }
+    }
+    return best;
+  }
+
+  return { forwardPoints, fitSpeed, norm, cleanTitle, hashLine, sim, parseLrc, lookup, fetchJson, matchLines, mapCandidate, rank, choose, currentLine, artistOk, titleOk };
 });
